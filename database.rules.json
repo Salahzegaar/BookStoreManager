@@ -1,0 +1,112 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "Kasebo_Users": {
+      "$uid": {
+        ".read": "auth != null && data.child('uid').val() == auth.uid",
+        ".write": "auth != null && ((($uid == auth.uid) && newData.exists() && newData.child('uid').val() == auth.uid) || (data.exists() && data.child('uid').val() == auth.uid && newData.exists()))",
+        ".validate": "newData.hasChildren(['uid','email','storeCode']) && newData.child('uid').val() == auth.uid && newData.child('email').val() == auth.token.email && newData.child('storeCode').val().matches(/^KSB-[A-Z0-9]{8,12}$/) && (!newData.hasChild('role') || newData.child('role').val() == 'owner' || newData.child('role').val() == 'admin' || newData.child('role').val() == 'cashier')"
+      }
+    },
+    "Kasebo_Stores": {
+      "$storeId": {
+        ".read": "auth != null && data.child('ownerUid').val() == auth.uid",
+        ".write": "auth != null && ((!data.exists() && newData.child('ownerUid').val() == auth.uid) || (data.exists() && data.child('ownerUid').val() == auth.uid))",
+        ".validate": "newData.hasChildren(['storeCode','ownerUid']) && newData.child('storeCode').val() == $storeId && ((!data.exists() && newData.child('ownerUid').val() == auth.uid) || (data.exists() && newData.child('ownerUid').val() == data.child('ownerUid').val()))",
+        "members": {
+          "$uid": {
+            ".read": "auth != null && (auth.uid == $uid || data.parent().parent().child('ownerUid').val() == auth.uid)",
+            ".write": "auth != null && (data.parent().parent().child('ownerUid').val() == auth.uid || (auth.uid == $uid && !data.exists() && root.child('Kasebo_Stores').child($storeId).child('employeeInvites').child(newData.child('inviteToken').val()).exists() && root.child('Kasebo_Stores').child($storeId).child('employeeInvites').child(newData.child('inviteToken').val()).child('status').val() == 'pending' && root.child('Kasebo_Stores').child($storeId).child('employeeInvites').child(newData.child('inviteToken').val()).child('email').val() == auth.token.email))",
+            ".validate": "newData.hasChildren(['uid','email','role','inviteToken','joinedAt','active']) && newData.child('uid').val() == $uid && newData.child('email').val() == auth.token.email && (newData.child('role').val() == 'admin' || newData.child('role').val() == 'cashier') && newData.child('active').isBoolean() && (data.exists() || newData.child('role').val() == root.child('Kasebo_Stores').child($storeId).child('employeeInvites').child(newData.child('inviteToken').val()).child('role').val())"
+          }
+        },
+        "archives": {
+          "$archiveId": {
+            ".write": "auth != null && (data.parent().parent().child('ownerUid').val() == auth.uid || data.parent().parent().child('members').child(auth.uid).child('role').val() == 'admin')"
+          },
+          ".read": "auth != null && (data.parent().child('ownerUid').val() == auth.uid || data.parent().child('members').child(auth.uid).child('active').val() == true)"
+        },
+        "products": {
+          ".indexOn": ["id"],
+          ".write": "auth != null && (data.parent().child('ownerUid').val() == auth.uid || data.parent().child('members').child(auth.uid).child('role').val() == 'admin')",
+          ".read": "auth != null && (data.parent().child('ownerUid').val() == auth.uid || data.parent().child('members').child(auth.uid).child('active').val() == true)",
+          "$productId": {
+            ".write": "auth != null && (data.parent().parent().child('ownerUid').val() == auth.uid || data.parent().parent().child('members').child(auth.uid).child('role').val() == 'admin' || (data.parent().parent().child('members').child(auth.uid).child('role').val() == 'cashier' && data.exists()))",
+            ".validate": "newData.hasChildren(['id','name','barcode','purchasePrice','sellingPrice','stockQuantity','category','unitType','imageUrl','wholesalePrice','minStockAlert','expiryDate']) && newData.child('id').isString() && newData.child('stockQuantity').isNumber() && newData.child('stockQuantity').val() >= 0 && (data.parent().parent().child('ownerUid').val() == auth.uid || data.parent().parent().child('members').child(auth.uid).child('role').val() == 'admin' || (data.parent().parent().child('members').child(auth.uid).child('role').val() == 'cashier' && data.exists() && newData.child('id').val() == data.child('id').val() && newData.child('name').val() == data.child('name').val() && newData.child('barcode').val() == data.child('barcode').val() && newData.child('purchasePrice').val() == data.child('purchasePrice').val() && newData.child('sellingPrice').val() == data.child('sellingPrice').val() && newData.child('category').val() == data.child('category').val() && newData.child('unitType').val() == data.child('unitType').val() && newData.child('imageUrl').val() == data.child('imageUrl').val() && newData.child('wholesalePrice').val() == data.child('wholesalePrice').val() && newData.child('minStockAlert').val() == data.child('minStockAlert').val() && newData.child('expiryDate').val() == data.child('expiryDate').val()))"
+          }
+        },
+        "expenses": {
+          ".write": "auth != null && (data.parent().child('ownerUid').val() == auth.uid || data.parent().child('members').child(auth.uid).child('role').val() == 'admin')",
+          ".read": "auth != null && (data.parent().child('ownerUid').val() == auth.uid || data.parent().child('members').child(auth.uid).child('active').val() == true)"
+        },
+        "customers": {
+          ".write": "auth != null && (data.parent().child('ownerUid').val() == auth.uid || data.parent().child('members').child(auth.uid).child('role').val() == 'admin')",
+          ".read": "auth != null && (data.parent().child('ownerUid').val() == auth.uid || data.parent().child('members').child(auth.uid).child('active').val() == true)",
+          "$customerId": {
+            "records": {
+              "$recordId": {
+                ".write": "auth != null && (data.parent().parent().parent().parent().child('ownerUid').val() == auth.uid || data.parent().parent().parent().parent().child('members').child(auth.uid).child('role').val() == 'admin' || (data.parent().parent().parent().parent().child('members').child(auth.uid).child('role').val() == 'cashier' && !data.exists() && root.child('Kasebo_Stores').child($storeId).child('customers').child($customerId).exists()))",
+                ".validate": "newData.hasChildren(['id','title','amount','isReceivable','timestamp','createdByUid','paymentMethod']) && newData.child('id').val() == $recordId && newData.child('amount').isNumber() && newData.child('amount').val() > 0 && newData.child('isReceivable').isBoolean() && newData.child('timestamp').isNumber() && (data.exists() ? (newData.child('createdByUid').val() == data.child('createdByUid').val() || (data.child('createdByUid').val() == '' && newData.child('createdByUid').val() == auth.uid)) : newData.child('createdByUid').val() == auth.uid) && newData.child('paymentMethod').isString()"
+              }
+            }
+          }
+        },
+        "totalCash": {
+          ".write": "auth != null && (data.parent().child('ownerUid').val() == auth.uid || data.parent().child('members').child(auth.uid).child('role').val() == 'admin')",
+          ".validate": "newData.isNumber()",
+          ".read": "auth != null && (data.parent().child('ownerUid').val() == auth.uid || data.parent().child('members').child(auth.uid).child('active').val() == true)"
+        },
+        "totalProfit": {
+          ".write": "auth != null && (data.parent().child('ownerUid').val() == auth.uid || data.parent().child('members').child(auth.uid).child('role').val() == 'admin')",
+          ".validate": "newData.isNumber()",
+          ".read": "auth != null && (data.parent().child('ownerUid').val() == auth.uid || data.parent().child('members').child(auth.uid).child('active').val() == true)"
+        },
+        "checkoutOperations": {
+          "$invoiceId": {
+            ".write": "auth != null && (data.parent().parent().child('ownerUid').val() == auth.uid || data.parent().parent().child('members').child(auth.uid).child('role').val() == 'admin' || (data.parent().parent().child('members').child(auth.uid).child('role').val() == 'cashier' && !data.exists()))",
+            ".validate": "newData.hasChildren(['invoiceId','uid','attemptId','timestamp','total','status']) && newData.child('invoiceId').val() == $invoiceId && newData.child('uid').val() == auth.uid && newData.child('attemptId').isString() && newData.child('timestamp').isNumber() && newData.child('total').isNumber() && newData.child('total').val() >= 0 && newData.child('status').val() == 'COMMITTED' && (!data.exists() || (newData.child('invoiceId').val() == data.child('invoiceId').val() && newData.child('uid').val() == data.child('uid').val() && newData.child('attemptId').val() == data.child('attemptId').val() && newData.child('timestamp').val() == data.child('timestamp').val() && newData.child('total').val() == data.child('total').val() && newData.child('status').val() == data.child('status').val()))"
+          },
+          ".read": "auth != null && (data.parent().child('ownerUid').val() == auth.uid || data.parent().child('members').child(auth.uid).child('active').val() == true)"
+        },
+        "sales": {
+          "$saleId": {
+            ".write": "auth != null && (data.parent().parent().child('ownerUid').val() == auth.uid || data.parent().parent().child('members').child(auth.uid).child('role').val() == 'admin' || (data.parent().parent().child('members').child(auth.uid).child('role').val() == 'cashier' && !data.exists()))",
+            ".validate": "newData.hasChildren(['saleId','invoiceId','productId','productName','quantity','revenue','profit','timestamp']) && newData.child('saleId').isString() && newData.child('saleId').val().length > 0 && newData.child('invoiceId').isString() && newData.child('productId').isString() && newData.child('productName').isString() && newData.child('quantity').isNumber() && newData.child('quantity').val() > 0 && newData.child('revenue').isNumber() && newData.child('revenue').val() >= 0 && newData.child('profit').isNumber() && newData.child('timestamp').isNumber() && ((!data.exists() && newData.child('staffUid').isString() && newData.child('staffUid').val() == auth.uid) || (data.exists() && (!newData.hasChild('staffUid') || (newData.child('staffUid').isString() && newData.child('staffUid').val() == data.child('staffUid').val())))) && (!data.exists() || (newData.child('saleId').val() == data.child('saleId').val() && newData.child('invoiceId').val() == data.child('invoiceId').val() && newData.child('productId').val() == data.child('productId').val() && newData.child('quantity').val() == data.child('quantity').val() && newData.child('revenue').val() == data.child('revenue').val() && newData.child('profit').val() == data.child('profit').val() && newData.child('timestamp').val() == data.child('timestamp').val()))"
+          },
+          ".read": "auth != null && (data.parent().child('ownerUid').val() == auth.uid || data.parent().child('members').child(auth.uid).child('active').val() == true)"
+        },
+        "employeeInvites": {
+          ".indexOn": ["createdBy", "email"],
+          ".read": "auth != null && (data.parent().child('ownerUid').val() == auth.uid || data.parent().child('members').child(auth.uid).child('role').val() == 'admin' || (query.orderByChild == 'createdBy' && query.equalTo == auth.uid))",
+          "$inviteToken": {
+            ".read": "auth != null && (data.parent().parent().child('ownerUid').val() == auth.uid || data.parent().parent().child('members').child(auth.uid).child('role').val() == 'admin' || data.child('createdBy').val() == auth.uid || data.child('email').val() == auth.token.email)",
+            ".write": "auth != null && (data.parent().parent().child('ownerUid').val() == auth.uid || data.parent().parent().child('members').child(auth.uid).child('role').val() == 'admin' || (data.exists() && data.child('email').val() == auth.token.email && data.child('status').val() == 'pending' && newData.child('status').val() == 'claimed'))",
+            ".validate": "newData.hasChildren(['storeId','email','role','createdBy','createdAt','expiresAt','status']) && newData.child('storeId').val() == $storeId && (!data.exists() || newData.hasChild('emailKey')) && (newData.child('role').val() == 'admin' || newData.child('role').val() == 'cashier') && (newData.child('status').val() == 'pending' || newData.child('status').val() == 'claimed') && (!data.exists() || (data.child('status').val() == 'pending' && newData.child('status').val() == 'claimed'))"
+          }
+        },
+        "employeeInviteIndex": {
+          "$emailKey": {
+            ".read": "auth != null && (data.parent().parent().child('ownerUid').val() == auth.uid || data.parent().parent().child('members').child(auth.uid).child('role').val() == 'admin')",
+            ".write": "auth != null && (data.parent().parent().child('ownerUid').val() == auth.uid || data.parent().parent().child('members').child(auth.uid).child('role').val() == 'admin' || (data.exists() && data.child('status').val() == 'pending' && newData.child('status').val() == 'claimed' && newData.child('claimedUid').val() == auth.uid))",
+            ".validate": "newData.hasChildren(['token','email','status','createdBy','createdAt']) && (newData.child('status').val() == 'pending' || (newData.child('status').val() == 'claimed' && newData.child('claimedUid').isString()))"
+          }
+        },
+        "ownerUid": {
+          ".read": "auth != null && (data.parent().child('ownerUid').val() == auth.uid || data.parent().child('members').child(auth.uid).child('active').val() == true)"
+        }
+      }
+    },
+    "Kasebo_App_Update": {
+      ".read": true,
+      ".write": false
+    },
+    "Kasebo_InviteIndex": {
+      "$token": {
+        ".read": "true",
+        ".write": "auth != null && ((data.exists() && data.child('email').val() == auth.token.email && newData.child('status').val() == 'claimed' && newData.child('claimedUid').val() == auth.uid) || (newData.exists() && (root.child('Kasebo_Stores').child(newData.child('storeId').val()).child('ownerUid').val() == auth.uid || root.child('Kasebo_Stores').child(newData.child('storeId').val()).child('members').child(auth.uid).child('role').val() == 'admin')))",
+        ".validate": "newData.hasChildren(['storeId','emailKey','status','expiresAt']) && newData.child('storeId').isString() && newData.child('emailKey').isString() && (newData.child('status').val() == 'pending' || (newData.child('status').val() == 'claimed' && newData.child('claimedUid').isString()))"
+      }
+    }
+  }
+}

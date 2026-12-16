@@ -1,0 +1,3 @@
+احذف هذين الملفين من مشروعك (متجر الزبائن):
+app/src/main/kotlin/com/example/bookstoremanager/ui/CustomerShopScreen.kt
+app/src/main/kotlin/com/example/bookstoremanager/data/CustomerOrderManager.kt
