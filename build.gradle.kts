@@ -13,8 +13,8 @@ android {
         applicationId = "com.example.bookstoremanager"
         minSdk = 21
         targetSdk = 34
-        versionCode = 55
-        versionName = "1.8.25"
+        versionCode = 56
+        versionName = "1.8.26"
     }
 
     buildTypes {
