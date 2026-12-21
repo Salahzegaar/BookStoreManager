@@ -30,6 +30,7 @@ class InventoryManager(internal val context: Context) {
     internal var jsonFile = File(context.filesDir, "kasebo_guest.json")
     internal var storeListener: ValueEventListener? = null
     internal val scopedStoreListeners = mutableListOf<Pair<com.google.firebase.database.DatabaseReference, ValueEventListener>>()
+    internal var realtimeSyncStarting = false
 
     internal val productList = mutableListOf<Product>()
     internal val salesHistory = mutableListOf<SaleRecord>()

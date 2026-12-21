@@ -2,6 +2,7 @@ package com.example.bookstoremanager.data
 
 import android.content.Context
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.MutableData
 import com.google.firebase.database.DataSnapshot
@@ -12,6 +13,14 @@ import java.util.UUID
 
 /** Employee invitation/account workflow isolated from the core authentication boundary. */
 class EmployeeAuthService(private val context: Context) {
+
+    companion object {
+        // Phase 0 decision: invites are valid for 48 hours. The rules cap
+        // newly created invites at 48h (+5m clock skew), so every creation
+        // path must use this same lifetime.
+        const val INVITE_TTL_MS: Long = 48L * 60L * 60L * 1000L
+    }
+
     private val dbRef = FirebaseDatabase.getInstance().reference
     private val auth: FirebaseAuth by lazy { FirebaseAuth.getInstance() }
 
@@ -38,7 +47,7 @@ class EmployeeAuthService(private val context: Context) {
         val invite = hashMapOf<String, Any>(
             "storeId" to storeCode, "email" to cleanEmail, "emailKey" to emailKey, "role" to normalizedRole,
             "displayName" to displayName.trim(), "createdBy" to uid, "createdAt" to now,
-            "expiresAt" to (now + 7L * 24L * 60L * 60L * 1000L), "status" to "pending"
+            "expiresAt" to (now + INVITE_TTL_MS), "status" to "pending"
         )
 
         // Reserve the normalized email atomically first. This guarantees that one email
@@ -71,7 +80,7 @@ class EmployeeAuthService(private val context: Context) {
                     "storeId" to storeCode,
                     "emailKey" to emailKey,
                     "status" to "pending",
-                    "expiresAt" to (now + 7L * 24L * 60L * 60L * 1000L)
+                    "expiresAt" to (now + INVITE_TTL_MS)
                 )
                 val createUpdates = hashMapOf<String, Any>(
                     "Kasebo_Stores/$storeCode/employeeInvites/$token" to invite,
@@ -222,63 +231,114 @@ class EmployeeAuthService(private val context: Context) {
                     return@addOnSuccessListener
                 }
 
+                // Phase 0: claiming an invite requires a verified email.
+                // Create the account (or sign in on the resume path after
+                // verification), send/re-send the verification link while
+                // unverified, and only write the membership once verified.
+                // Pressing the join button again with the same email,
+                // password and token re-sends the link before verification
+                // and completes the claim after it. Note the 48-hour invite
+                // clock keeps running while verification is pending.
                 auth.createUserWithEmailAndPassword(cleanEmail, pass).addOnCompleteListener { task ->
-                    if (!task.isSuccessful) { onFailure(task.exception?.message ?: "فشل إنشاء حساب الموظف."); return@addOnCompleteListener }
-                    val newUid = auth.currentUser?.uid
-                    if (newUid.isNullOrBlank()) { auth.signOut(); onFailure("تعذر تحديد هوية الموظف."); return@addOnCompleteListener }
-
-                    val inviteRef = dbRef.child("Kasebo_Stores").child(storeCode).child("employeeInvites").child(token)
-                    inviteRef.get().addOnSuccessListener { invite ->
-                        val inviteEmail = invite.child("email").getValue(String::class.java).orEmpty()
-                        val inviteRole = invite.child("role").getValue(String::class.java).orEmpty().lowercase()
-                        val inviteStatus = invite.child("status").getValue(String::class.java).orEmpty()
-                        val inviteExpiry = invite.child("expiresAt").getValue(Long::class.java) ?: 0L
-                        if (!invite.exists() || inviteStatus != "pending" || inviteExpiry < System.currentTimeMillis() ||
-                            inviteEmail != cleanEmail || inviteRole !in listOf("admin", "cashier")) {
-                            auth.currentUser?.delete()
-                            auth.signOut()
-                            onFailure("الدعوة غير صالحة أو تم استخدامها.")
-                            return@addOnSuccessListener
+                    when {
+                        task.isSuccessful ->
+                            continueInviteClaim(cleanEmail, token, storeCode, createdNewAccount = true, onSuccess, onFailure)
+                        task.exception is FirebaseAuthUserCollisionException -> {
+                            auth.signInWithEmailAndPassword(cleanEmail, pass)
+                                .addOnCompleteListener { signInTask ->
+                                    if (signInTask.isSuccessful) {
+                                        continueInviteClaim(cleanEmail, token, storeCode, createdNewAccount = false, onSuccess, onFailure)
+                                    } else {
+                                        onFailure("هذا البريد مسجل بالفعل. تأكد من كلمة السر، ثم حاول مجددًا لإكمال الانضمام بعد تحقق البريد.")
+                                    }
+                                }
                         }
-
-                        val userData = hashMapOf<String, Any>(
-                            "email" to cleanEmail, "storeCode" to storeCode, "uid" to newUid,
-                            "role" to inviteRole, "createdTimestamp" to System.currentTimeMillis()
-                        )
-                        val memberData = hashMapOf<String, Any>(
-                            "uid" to newUid, "email" to cleanEmail, "role" to inviteRole,
-                            "displayName" to invite.child("displayName").getValue(String::class.java).orEmpty(),
-                            "inviteToken" to token, "joinedAt" to System.currentTimeMillis(), "active" to true
-                        )
-                        val updates = hashMapOf<String, Any>(
-                            "Kasebo_Users/$newUid" to userData,
-                            "Kasebo_Stores/$storeCode/members/$newUid" to memberData,
-                            "Kasebo_Stores/$storeCode/employeeInvites/$token/status" to "claimed",
-                            "Kasebo_Stores/$storeCode/employeeInvites/$token/claimedUid" to newUid,
-                            "Kasebo_Stores/$storeCode/employeeInvites/$token/claimedAt" to System.currentTimeMillis(),
-                            "Kasebo_Stores/$storeCode/employeeInviteIndex/${emailIndexKey(cleanEmail)}/status" to "claimed",
-                            "Kasebo_Stores/$storeCode/employeeInviteIndex/${emailIndexKey(cleanEmail)}/claimedUid" to newUid,
-                            "Kasebo_Stores/$storeCode/employeeInviteIndex/${emailIndexKey(cleanEmail)}/claimedAt" to System.currentTimeMillis(),
-                            "Kasebo_InviteIndex/$token/status" to "claimed",
-                            "Kasebo_InviteIndex/$token/claimedUid" to newUid,
-                            "Kasebo_InviteIndex/$token/claimedAt" to System.currentTimeMillis()
-                        )
-                        dbRef.updateChildren(updates).addOnSuccessListener {
-                            val sessionRole = if (inviteRole == "admin") "Admin" else "Cashier"
-                            SessionStore.save(context, storeCode, newUid, sessionRole)
-                            onSuccess(storeCode)
-                        }.addOnFailureListener {
-                            auth.currentUser?.delete()
-                            auth.signOut()
-                            onFailure("تعذر إكمال ربط الموظف بالمتجر: ${it.message ?: "خطأ"}")
-                        }
-                    }.addOnFailureListener {
-                        auth.currentUser?.delete()
-                        auth.signOut()
-                        onFailure("تعذر قراءة بيانات الدعوة.")
+                        else -> onFailure(task.exception?.message ?: "فشل إنشاء حساب الموظف.")
                     }
                 }
             }
             .addOnFailureListener { onFailure("تعذر قراءة رمز الدعوة.") }
+    }
+
+    private fun continueInviteClaim(
+        cleanEmail: String,
+        token: String,
+        storeCode: String,
+        createdNewAccount: Boolean,
+        onSuccess: (String) -> Unit,
+        onFailure: (String) -> Unit
+    ) {
+        val user = auth.currentUser
+        val newUid = user?.uid
+        if (user == null || newUid.isNullOrBlank()) {
+            auth.signOut()
+            onFailure("تعذر تحديد هوية الموظف.")
+            return
+        }
+
+        EmailVerification.ensureVerified(
+            user,
+            onVerified = {
+                val inviteRef = dbRef.child("Kasebo_Stores").child(storeCode).child("employeeInvites").child(token)
+                inviteRef.get().addOnSuccessListener { invite ->
+                    val inviteEmail = invite.child("email").getValue(String::class.java).orEmpty()
+                    val inviteRole = invite.child("role").getValue(String::class.java).orEmpty().lowercase()
+                    val inviteStatus = invite.child("status").getValue(String::class.java).orEmpty()
+                    val inviteExpiry = invite.child("expiresAt").getValue(Long::class.java) ?: 0L
+                    if (!invite.exists() || inviteStatus != "pending" || inviteExpiry < System.currentTimeMillis() ||
+                        inviteEmail != cleanEmail || inviteRole !in listOf("admin", "cashier")) {
+                        // Only an account created by this very attempt is
+                        // removed, so the employee can retry with a fresh
+                        // invite; a pre-existing account is never deleted.
+                        if (createdNewAccount) auth.currentUser?.delete()
+                        auth.signOut()
+                        onFailure("الدعوة غير صالحة أو تم استخدامها. اطلب دعوة جديدة من صاحب المتجر.")
+                        return@addOnSuccessListener
+                    }
+
+                    val userData = hashMapOf<String, Any>(
+                        "email" to cleanEmail, "storeCode" to storeCode, "uid" to newUid,
+                        "role" to inviteRole, "createdTimestamp" to System.currentTimeMillis()
+                    )
+                    val memberData = hashMapOf<String, Any>(
+                        "uid" to newUid, "email" to cleanEmail, "role" to inviteRole,
+                        "displayName" to invite.child("displayName").getValue(String::class.java).orEmpty(),
+                        "inviteToken" to token, "joinedAt" to System.currentTimeMillis(), "active" to true
+                    )
+                    val updates = hashMapOf<String, Any>(
+                        "Kasebo_Users/$newUid" to userData,
+                        "Kasebo_Stores/$storeCode/members/$newUid" to memberData,
+                        "Kasebo_Stores/$storeCode/employeeInvites/$token/status" to "claimed",
+                        "Kasebo_Stores/$storeCode/employeeInvites/$token/claimedUid" to newUid,
+                        "Kasebo_Stores/$storeCode/employeeInvites/$token/claimedAt" to System.currentTimeMillis(),
+                        "Kasebo_Stores/$storeCode/employeeInviteIndex/${emailIndexKey(cleanEmail)}/status" to "claimed",
+                        "Kasebo_Stores/$storeCode/employeeInviteIndex/${emailIndexKey(cleanEmail)}/claimedUid" to newUid,
+                        "Kasebo_Stores/$storeCode/employeeInviteIndex/${emailIndexKey(cleanEmail)}/claimedAt" to System.currentTimeMillis(),
+                        "Kasebo_InviteIndex/$token/status" to "claimed",
+                        "Kasebo_InviteIndex/$token/claimedUid" to newUid,
+                        "Kasebo_InviteIndex/$token/claimedAt" to System.currentTimeMillis()
+                    )
+                    dbRef.updateChildren(updates).addOnSuccessListener {
+                        val sessionRole = if (inviteRole == "admin") "Admin" else "Cashier"
+                        SessionStore.save(context, storeCode, newUid, sessionRole)
+                        onSuccess(storeCode)
+                    }.addOnFailureListener {
+                        if (createdNewAccount) auth.currentUser?.delete()
+                        auth.signOut()
+                        onFailure("تعذر إكمال ربط الموظف بالمتجر: ${it.message ?: "خطأ"}")
+                    }
+                }.addOnFailureListener {
+                    if (createdNewAccount) auth.currentUser?.delete()
+                    auth.signOut()
+                    onFailure("تعذر قراءة بيانات الدعوة.")
+                }
+            },
+            onFailure = { message ->
+                // Verification pending: keep the account so the employee can
+                // resume with the same email/password/token after verifying.
+                auth.signOut()
+                onFailure(message)
+            }
+        )
     }
 }

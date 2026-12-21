@@ -141,6 +141,7 @@ internal fun InventoryManager.stopRealtimeSync() {
         }
         scopedStoreListeners.clear()
         storeListener = null
+        realtimeSyncStarting = false
     }
 
     // مزامنة غير مدمرة + دعم العمل دون اتصال: التعديلات المحلية تبقى محفوظة حتى عودة الشبكة.

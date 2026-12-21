@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.Transaction
 import java.security.MessageDigest
@@ -37,53 +38,114 @@ class AuthManager(private val context: Context) {
             return
         }
 
-        val generatedStoreCode = generateUniqueStoreCode()
-
+        // Phase 0: the rules require a verified email before the store and
+        // Kasebo_Users records can be created. A new account is therefore
+        // created first, sent a verification link, and the store write only
+        // happens on a later attempt (same email/password) once the email is
+        // verified. Pressing the button again re-sends the link before
+        // verification and completes registration after it.
         auth.createUserWithEmailAndPassword(cleanEmail, pass)
             .addOnCompleteListener { task ->
-                if (!task.isSuccessful) {
-                    onFailure(task.exception?.message ?: "فشل إنشاء الحساب.")
-                    return@addOnCompleteListener
-                }
-
-                val uid = auth.currentUser?.uid
-                if (uid.isNullOrBlank()) {
-                    auth.signOut()
-                    onFailure("تعذر تحديد هوية الحساب الجديد.")
-                    return@addOnCompleteListener
-                }
-
-                val userData = hashMapOf<String, Any>(
-                    "email" to cleanEmail,
-                    "storeCode" to generatedStoreCode,
-                    "uid" to uid,
-                    "createdTimestamp" to System.currentTimeMillis()
-                )
-
-                val storeData = hashMapOf<String, Any>(
-                    "storeUserEmail" to cleanEmail,
-                    "storeCode" to generatedStoreCode,
-                    "ownerUid" to uid,
-                    "createdTimestamp" to System.currentTimeMillis()
-                )
-
-                // Atomic multi-location write: no orphan user/store pair.
-                val updates = hashMapOf<String, Any>(
-                    "Kasebo_Users/$uid" to userData,
-                    "Kasebo_Stores/$generatedStoreCode" to storeData
-                )
-
-                dbRef.updateChildren(updates)
-                    .addOnSuccessListener {
-                        SessionStore.save(context, generatedStoreCode, uid, "Admin")
-                        onSuccess(generatedStoreCode)
+                when {
+                    task.isSuccessful -> continueStoreRegistration(cleanEmail, onSuccess, onFailure)
+                    task.exception is FirebaseAuthUserCollisionException -> {
+                        // Account already exists: this is the resume path after
+                        // email verification (or an existing account). Signing
+                        // in requires the correct password.
+                        auth.signInWithEmailAndPassword(cleanEmail, pass)
+                            .addOnCompleteListener { signInTask ->
+                                if (signInTask.isSuccessful) {
+                                    continueStoreRegistration(cleanEmail, onSuccess, onFailure)
+                                } else {
+                                    onFailure("هذا البريد مسجل بالفعل. تأكد من كلمة السر، ثم حاول مجددًا لإكمال إنشاء المتجر بعد تحقق البريد.")
+                                }
+                            }
                     }
-                    .addOnFailureListener { e ->
-                        // The Firebase Auth account remains valid, but we do not create
-                        // a local session when the store record was not created.
-                        auth.signOut()
-                        onFailure(e.message ?: "تعذر إنشاء بيانات المتجر.")
+                    else -> onFailure(task.exception?.message ?: "فشل إنشاء الحساب.")
+                }
+            }
+    }
+
+    private fun continueStoreRegistration(
+        cleanEmail: String,
+        onSuccess: (storeCode: String) -> Unit,
+        onFailure: (errorMessage: String) -> Unit
+    ) {
+        val user = auth.currentUser
+        val uid = user?.uid
+        if (user == null || uid.isNullOrBlank()) {
+            auth.signOut()
+            onFailure("تعذر تحديد هوية الحساب الجديد.")
+            return
+        }
+
+        EmailVerification.ensureVerified(
+            user,
+            onVerified = {
+                // Never overwrite an existing account's store pointer: an
+                // account that already has a Kasebo_Users record belongs to
+                // a store and should sign in instead. A denied/absent read
+                // means no record yet, so registration may proceed; the
+                // write below still fails safely if that assumption is wrong.
+                dbRef.child("Kasebo_Users").child(uid).get()
+                    .addOnSuccessListener { existing ->
+                        if (existing.exists()) {
+                            auth.signOut()
+                            onFailure("لديك حساب مرتبط بمتجر بالفعل. سجّل الدخول بدل إنشاء متجر جديد.")
+                        } else {
+                            createStoreRecords(cleanEmail, uid, onSuccess, onFailure)
+                        }
                     }
+                    .addOnFailureListener {
+                        createStoreRecords(cleanEmail, uid, onSuccess, onFailure)
+                    }
+            },
+            onFailure = { message ->
+                // No local session until the store record exists.
+                auth.signOut()
+                onFailure(message)
+            }
+        )
+    }
+
+    private fun createStoreRecords(
+        cleanEmail: String,
+        uid: String,
+        onSuccess: (storeCode: String) -> Unit,
+        onFailure: (errorMessage: String) -> Unit
+    ) {
+        val generatedStoreCode = generateUniqueStoreCode()
+
+        val userData = hashMapOf<String, Any>(
+            "email" to cleanEmail,
+            "storeCode" to generatedStoreCode,
+            "uid" to uid,
+            "createdTimestamp" to System.currentTimeMillis()
+        )
+
+        val storeData = hashMapOf<String, Any>(
+            "storeUserEmail" to cleanEmail,
+            "storeCode" to generatedStoreCode,
+            "ownerUid" to uid,
+            "createdTimestamp" to System.currentTimeMillis()
+        )
+
+        // Atomic multi-location write: no orphan user/store pair.
+        val updates = hashMapOf<String, Any>(
+            "Kasebo_Users/$uid" to userData,
+            "Kasebo_Stores/$generatedStoreCode" to storeData
+        )
+
+        dbRef.updateChildren(updates)
+            .addOnSuccessListener {
+                SessionStore.save(context, generatedStoreCode, uid, "Admin")
+                onSuccess(generatedStoreCode)
+            }
+            .addOnFailureListener { e ->
+                // The Firebase Auth account remains valid, but we do not create
+                // a local session when the store record was not created.
+                auth.signOut()
+                onFailure(e.message ?: "تعذر إنشاء بيانات المتجر.")
             }
     }
 
@@ -126,7 +188,7 @@ class AuthManager(private val context: Context) {
             if (snapshot.exists()) {
                 val storeCode = snapshot.child("storeCode").getValue(String::class.java).orEmpty()
                 if (storeCode.isBlank()) {
-                    auth.signOut(); onFailure("بيانات حساب المتجر غير مكتملة."); return@addOnSuccessListener
+                    auth.signOut(); onFailure("حسابك غير مكتمل بعد. إن كنت تنشئ متجرًا فاضغط «إنشاء متجر جديد» بنفس البريد وكلمة السر بعد تحقق البريد، وإن كنت موظفًا فاضغط «الانضمام إلى متجر» وأدخل رمز الدعوة."); return@addOnSuccessListener
                 }
                 finishRoleAwareLogin(uid, email, storeCode, onSuccess, onFailure)
                 return@addOnSuccessListener
@@ -138,7 +200,7 @@ class AuthManager(private val context: Context) {
                     val legacyUid = legacy.child("uid").getValue(String::class.java)
                     val legacyStore = legacy.child("storeCode").getValue(String::class.java).orEmpty()
                     if (!legacy.exists() || legacyUid != uid || legacyStore.isBlank()) {
-                        auth.signOut(); onFailure("بيانات حساب المتجر غير مكتملة."); return@addOnSuccessListener
+                        auth.signOut(); onFailure("حسابك غير مكتمل بعد. إن كنت تنشئ متجرًا فاضغط «إنشاء متجر جديد» بنفس البريد وكلمة السر بعد تحقق البريد، وإن كنت موظفًا فاضغط «الانضمام إلى متجر» وأدخل رمز الدعوة."); return@addOnSuccessListener
                     }
                     val migrated = hashMapOf<String, Any>(
                         "email" to email, "storeCode" to legacyStore, "uid" to uid,
@@ -147,7 +209,14 @@ class AuthManager(private val context: Context) {
                     )
                     userRef.setValue(migrated).addOnSuccessListener {
                         finishRoleAwareLogin(uid, email, legacyStore, onSuccess, onFailure)
-                    }.addOnFailureListener { auth.signOut(); onFailure("تعذر ترحيل بيانات الحساب.") }
+                    }.addOnFailureListener {
+                        // Existing owners must not be locked out of day-to-day
+                        // work because the one-time record migration was
+                        // denied (Phase 0 requires a verified email to create
+                        // the Kasebo_Users record). Continue the login; the
+                        // migration can complete on a later verified login.
+                        finishRoleAwareLogin(uid, email, legacyStore, onSuccess, onFailure)
+                    }
                 }
                 .addOnFailureListener { auth.signOut(); onFailure("فشل الاتصال ببيانات الحساب.") }
         }.addOnFailureListener { auth.signOut(); onFailure("فشل الاتصال ببيانات الحساب.") }

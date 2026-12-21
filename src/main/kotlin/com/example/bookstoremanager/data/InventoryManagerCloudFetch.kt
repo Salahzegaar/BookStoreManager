@@ -137,13 +137,14 @@ private fun InventoryManager.fetchDataFromFirebaseNow(storeId: String, onSuccess
             if (!member.exists() || !active || role !in listOf("admin", "cashier")) {
                 clearSession(); onFailure("لا تملك صلاحية الوصول إلى هذا المتجر."); return@addOnSuccessListener
             }
-            loadMemberScopedStore(store, onSuccess, onFailure, startedAt)
+            loadMemberScopedStore(store, role, onSuccess, onFailure, startedAt)
         }.addOnFailureListener { onFailure("تعذر التحقق من عضوية المتجر.") }
     }.addOnFailureListener { onFailure("تعذر التحقق من المتجر: ${it.message ?: "خطأ اتصال"}") }
 }
 
 private fun InventoryManager.loadMemberScopedStore(
     store: com.google.firebase.database.DatabaseReference,
+    role: String,
     onSuccess: () -> Unit,
     onFailure: (String) -> Unit,
     startedAt: Long = System.currentTimeMillis()
@@ -152,14 +153,20 @@ private fun InventoryManager.loadMemberScopedStore(
     Thread {
         try {
             val t0 = System.currentTimeMillis()
+            // Phase 0: financial nodes are owner/active-admin only in the
+            // rules. Cashiers must not even attempt to read them, and a
+            // denied/skipped financial read must never fail the whole load.
+            val canReadFinancials = role == "admin"
             val productsTask = store.child("products").get()
             val salesTask = store.child("sales").get()
-            val expensesTask = store.child("expenses").get()
             val customersTask = store.child("customers").get()
-            val cashTask = store.child("totalCash").get()
-            val profitTask = store.child("totalProfit").get()
+            val expensesTask = if (canReadFinancials) store.child("expenses").get() else null
+            val cashTask = if (canReadFinancials) store.child("totalCash").get() else null
+            val profitTask = if (canReadFinancials) store.child("totalProfit").get() else null
             Tasks.await(
-                Tasks.whenAllComplete(productsTask, salesTask, expensesTask, customersTask, cashTask, profitTask),
+                Tasks.whenAllComplete(
+                    listOfNotNull(productsTask, salesTask, customersTask, expensesTask, cashTask, profitTask)
+                ),
                 FIREBASE_TIMEOUT_MS,
                 TimeUnit.MILLISECONDS
             )
@@ -167,15 +174,18 @@ private fun InventoryManager.loadMemberScopedStore(
 
             val productsSnap = if (productsTask.isSuccessful) productsTask.result else throw (productsTask.exception ?: RuntimeException("تعذر قراءة المنتجات."))
             val salesSnap = if (salesTask.isSuccessful) salesTask.result else throw (salesTask.exception ?: RuntimeException("تعذر قراءة المبيعات."))
-            val expensesSnap = if (expensesTask.isSuccessful) expensesTask.result else throw (expensesTask.exception ?: RuntimeException("تعذر قراءة المصروفات."))
             val customersSnap = if (customersTask.isSuccessful) customersTask.result else throw (customersTask.exception ?: RuntimeException("تعذر قراءة العملاء."))
-            val cashSnap = if (cashTask.isSuccessful) cashTask.result else null
-            val profitSnap = if (profitTask.isSuccessful) profitTask.result else null
+            // Financial snapshots are optional: skipped for cashiers, and a
+            // denied read for an admin degrades to empty/zero instead of
+            // failing products/sales/customers loading.
+            val expensesSnap = expensesTask?.takeIf { it.isSuccessful }?.result
+            val cashSnap = cashTask?.takeIf { it.isSuccessful }?.result
+            val profitSnap = profitTask?.takeIf { it.isSuccessful }?.result
 
             val parseStart = System.currentTimeMillis()
             val products = productsSnap.children.mapNotNull { parseProductSnapshot(it) }
             val sales = salesSnap.children.mapNotNull { parseSaleSnapshot(it) }
-            val expenses = expensesSnap.children.mapNotNull { parseExpenseSnapshot(it) }
+            val expenses = expensesSnap?.children?.mapNotNull { parseExpenseSnapshot(it) } ?: emptyList()
             val customers = customersSnap.children.map { cSnap ->
                 val cust = CustomerAccount(
                     id = cSnap.child("id").value?.toString() ?: cSnap.key.orEmpty(),
@@ -195,8 +205,12 @@ private fun InventoryManager.loadMemberScopedStore(
                 ))
                 cust
             }
-            val totalCash = cashSnap?.value?.toString()?.toDoubleOrNull() ?: sales.sumOf { it.revenue }
-            val totalProfit = profitSnap?.value?.toString()?.toDoubleOrNull() ?: sales.sumOf { it.profit }
+            // Never synthesize financial totals from sales for a cashier:
+            // 0 here means "not available to this role", and the dashboard
+            // hides the financial card for cashiers instead of showing a
+            // fabricated total as real.
+            val totalCash = cashSnap?.value?.toString()?.toDoubleOrNull() ?: 0.0
+            val totalProfit = profitSnap?.value?.toString()?.toDoubleOrNull() ?: 0.0
             android.util.Log.d("PerfTimer", "loadMemberScopedStore parse ${System.currentTimeMillis() - parseStart}ms (p=${products.size} s=${sales.size} e=${expenses.size} c=${customers.size})")
 
             Handler(Looper.getMainLooper()).post {
