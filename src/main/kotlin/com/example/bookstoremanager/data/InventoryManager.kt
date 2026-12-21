@@ -29,8 +29,12 @@ class InventoryManager(internal val context: Context) {
     internal var dbHelper = LocalDatabaseHelper(context, "kasebo_guest.db")
     internal var jsonFile = File(context.filesDir, "kasebo_guest.json")
     internal var storeListener: ValueEventListener? = null
+    internal var storeListenerRef: com.google.firebase.database.DatabaseReference? = null
     internal val scopedStoreListeners = mutableListOf<Pair<com.google.firebase.database.DatabaseReference, ValueEventListener>>()
     internal var realtimeSyncStarting = false
+    // Incremented on every start/stop so async callbacks from a previous
+    // store/user session can never attach listeners or clear a newer session.
+    internal var realtimeSyncGeneration = 0L
 
     internal val productList = mutableListOf<Product>()
     internal val salesHistory = mutableListOf<SaleRecord>()

@@ -32,7 +32,7 @@ class AuthManager(private val context: Context) {
         onSuccess: (storeCode: String) -> Unit,
         onFailure: (errorMessage: String) -> Unit
     ) {
-        val cleanEmail = email.trim()
+        val cleanEmail = email.trim().lowercase()
         if (cleanEmail.isBlank() || pass.length < 6) {
             onFailure("البريد الإلكتروني أو كلمة المرور غير صالحة.")
             return
@@ -84,9 +84,10 @@ class AuthManager(private val context: Context) {
             onVerified = {
                 // Never overwrite an existing account's store pointer: an
                 // account that already has a Kasebo_Users record belongs to
-                // a store and should sign in instead. A denied/absent read
-                // means no record yet, so registration may proceed; the
-                // write below still fails safely if that assumption is wrong.
+                // a store and should sign in instead. Only a confirmed
+                // absent record may create a new store; a transient read
+                // failure must abort, because treating it as "no record"
+                // could orphan an existing owner's store.
                 dbRef.child("Kasebo_Users").child(uid).get()
                     .addOnSuccessListener { existing ->
                         if (existing.exists()) {
@@ -97,7 +98,8 @@ class AuthManager(private val context: Context) {
                         }
                     }
                     .addOnFailureListener {
-                        createStoreRecords(cleanEmail, uid, onSuccess, onFailure)
+                        auth.signOut()
+                        onFailure("تعذر التحقق من حسابك الحالي، فلم يُنشأ متجر جديد. تحقق من الاتصال وحاول مجددًا بنفس البريد وكلمة السر.")
                     }
             },
             onFailure = { message ->
@@ -155,7 +157,7 @@ class AuthManager(private val context: Context) {
         onSuccess: (storeCode: String) -> Unit,
         onFailure: (errorMessage: String) -> Unit
     ) {
-        val cleanEmail = email.trim()
+        val cleanEmail = email.trim().lowercase()
         if (cleanEmail.isBlank() || pass.isBlank()) {
             onFailure("يرجى إدخال البريد الإلكتروني وكلمة السر.")
             return

@@ -43,8 +43,22 @@ matrix to pass in the Firebase emulator or a separate test project.
    `expenses`/`totalCash`/`totalProfit` for active admins only), are stored
    in `scopedStoreListeners` for removal on store switch/logout, and only
    schedule the existing debounced, request-coalesced, role-scoped refetch.
-   Loss of the membership record or a core node ends the session; a denied
-   financial node (e.g. after demotion) refetches under the current role.
+   Loss of the membership record or a core node
+   (`members/$uid`/`products`/`sales`/`customers`) ends the session instead
+   of silently keeping stale data; a denied financial node (e.g. after
+   demotion) refetches under the current role.
+5. **Static-review hardening.** Invite claim checks the existing
+   `Kasebo_Users/$uid` record first and never overwrites another store's
+   pointer (same-store active membership with the invited role completes
+   idempotently); owner registration treats a failed existing-record read
+   as an abort, not as "no record"; owner email is lowercased consistently.
+   Realtime start callbacks are generation-guarded so a previous
+   store/user session cannot attach listeners or clear a newer session,
+   and stopping sync removes every stored listener even when
+   `activeStoreId` is blank. The local session role is synced from the
+   server role on fetch and on membership changes, rebuilding listener
+   scope on demotion/promotion without re-login. Fetch results re-check
+   store/user identity before being applied or persisted locally.
 
 ## Still required before merge/deploy decisions
 

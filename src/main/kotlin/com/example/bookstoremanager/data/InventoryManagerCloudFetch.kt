@@ -40,6 +40,12 @@ private val fetchStartedAt = HashMap<String, Long>()
 private fun drainFetchWaiters(key: String): List<Pair<() -> Unit, (String) -> Unit>> =
     synchronized(fetchWaiters) { fetchWaiters.remove(key)?.toList() ?: emptyList() }
 
+// A fetch result may only be applied while the same store/user session is
+// still active; after a store switch or logout the result is dropped so
+// old-store data can never land in the new store's cache.
+internal fun InventoryManager.isFetchSessionCurrent(storeId: String, uid: String): Boolean =
+    activeStoreId == storeId && FirebaseAuth.getInstance().currentUser?.uid == uid
+
 // Serialised background writer for the local SQLite cache (keeps heavy writes off the UI thread).
 private val localPersistExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
 
@@ -119,31 +125,54 @@ private fun InventoryManager.fetchDataFromFirebaseNow(storeId: String, onSuccess
     val startedAt = System.currentTimeMillis()
 
     store.child("ownerUid").get().addOnSuccessListener { ownerSnapshot ->
+        if (!isFetchSessionCurrent(cleanStoreId, uid)) {
+            onFailure("تم تبديل المتجر أثناء التحديث، فلم تُطبَّق نتيجة المتجر السابق.")
+            return@addOnSuccessListener
+        }
         if (!ownerSnapshot.exists()) { onFailure("لم يتم العثور على متجر بهذا الكود."); return@addOnSuccessListener }
         if (ownerSnapshot.getValue(String::class.java) == uid) {
+            syncSessionRole(cleanStoreId, uid, "Admin")
             store.get().addOnSuccessListener { snapshot ->
                 android.util.Log.d("PerfTimer", "fetchDataFromFirebase(owner/full) network ${System.currentTimeMillis() - startedAt}ms; parsing async")
                 applyFullStoreSnapshot(snapshot, {
                     android.util.Log.d("PerfTimer", "fetchDataFromFirebase(owner/full) total ${System.currentTimeMillis() - startedAt}ms")
                     onSuccess()
-                }, onFailure)
+                }, onFailure, cleanStoreId, uid)
             }
                 .addOnFailureListener { onFailure("تعذر تحديث بيانات المتجر الآن: ${it.message ?: "لا يوجد اتصال"}. تم الاحتفاظ بالبيانات المحلية.") }
             return@addOnSuccessListener
         }
         store.child("members").child(uid).get().addOnSuccessListener { member ->
+            if (!isFetchSessionCurrent(cleanStoreId, uid)) {
+                onFailure("تم تبديل المتجر أثناء التحديث، فلم تُطبَّق نتيجة المتجر السابق.")
+                return@addOnSuccessListener
+            }
             val active = member.child("active").getValue(Boolean::class.java) ?: false
             val role = member.child("role").getValue(String::class.java).orEmpty().lowercase()
             if (!member.exists() || !active || role !in listOf("admin", "cashier")) {
                 clearSession(); onFailure("لا تملك صلاحية الوصول إلى هذا المتجر."); return@addOnSuccessListener
             }
-            loadMemberScopedStore(store, role, onSuccess, onFailure, startedAt)
+            // Sync the local session role with the server role so a
+            // demotion/promotion mid-session updates dashboard financial
+            // visibility and listener scope without re-login.
+            val sessionRole = if (role == "admin") "Admin" else "Cashier"
+            val roleChanged = SessionStore.storeId(context) == cleanStoreId &&
+                SessionStore.uid(context) == uid &&
+                SessionStore.role(context) != sessionRole
+            syncSessionRole(cleanStoreId, uid, sessionRole)
+            if (roleChanged && (storeListener != null || scopedStoreListeners.isNotEmpty())) {
+                stopRealtimeSync()
+                startRealtimeSync()
+            }
+            loadMemberScopedStore(store, cleanStoreId, uid, role, onSuccess, onFailure, startedAt)
         }.addOnFailureListener { onFailure("تعذر التحقق من عضوية المتجر.") }
     }.addOnFailureListener { onFailure("تعذر التحقق من المتجر: ${it.message ?: "خطأ اتصال"}") }
 }
 
 private fun InventoryManager.loadMemberScopedStore(
     store: com.google.firebase.database.DatabaseReference,
+    storeId: String,
+    uid: String,
     role: String,
     onSuccess: () -> Unit,
     onFailure: (String) -> Unit,
@@ -214,6 +243,10 @@ private fun InventoryManager.loadMemberScopedStore(
             android.util.Log.d("PerfTimer", "loadMemberScopedStore parse ${System.currentTimeMillis() - parseStart}ms (p=${products.size} s=${sales.size} e=${expenses.size} c=${customers.size})")
 
             Handler(Looper.getMainLooper()).post {
+                if (!isFetchSessionCurrent(storeId, uid)) {
+                    onFailure("تم تبديل المتجر أثناء التحديث، فلم تُطبَّق نتيجة المتجر السابق.")
+                    return@post
+                }
                 totalCashCollected = totalCash
                 totalRealProfit = totalProfit
                 replaceLocalData(products, sales, expenses, customers)
@@ -231,9 +264,15 @@ private fun InventoryManager.loadMemberScopedStore(
 internal fun InventoryManager.applyFullStoreSnapshot(
     snapshot: DataSnapshot,
     onSuccess: () -> Unit,
-    onFailure: (String) -> Unit
+    onFailure: (String) -> Unit,
+    expectedStoreId: String? = null,
+    expectedUid: String? = null
 ) {
     if (!snapshot.exists()) { onFailure("لم يتم العثور على متجر بهذا الكود."); return }
+    if (expectedStoreId != null && expectedUid != null && !isFetchSessionCurrent(expectedStoreId, expectedUid)) {
+        onFailure("تم تبديل المتجر أثناء التحديث، فلم تُطبَّق نتيجة المتجر السابق.")
+        return
+    }
     // Parse/persist off the Firebase callback thread to avoid blocking UI on large stores.
     Thread {
         try {
@@ -264,6 +303,10 @@ internal fun InventoryManager.applyFullStoreSnapshot(
             }
             android.util.Log.d("PerfTimer", "applyFullStoreSnapshot parse ${System.currentTimeMillis()-t0}ms (p=${products.size} s=${sales.size} e=${expenses.size} c=${customers.size})")
             Handler(Looper.getMainLooper()).post {
+                if (expectedStoreId != null && expectedUid != null && !isFetchSessionCurrent(expectedStoreId, expectedUid)) {
+                    onFailure("تم تبديل المتجر أثناء التحديث، فلم تُطبَّق نتيجة المتجر السابق.")
+                    return@post
+                }
                 totalCashCollected = totalCash
                 totalRealProfit = totalProfit
                 replaceLocalData(products, sales, expenses, customers)
@@ -287,11 +330,15 @@ private fun InventoryManager.replaceLocalData(
     val productsCopy = products.toList()
     val salesCopy = sales.toList()
     val expensesCopy = expenses.toList()
+    // Capture this store's helper now: reading dbHelper inside the
+    // background task could write this store's data into a newly bound
+    // store's database after a switch.
+    val persistHelper = dbHelper
     localPersistExecutor.execute {
         try {
             val persistStart = System.currentTimeMillis()
-            dbHelper.replaceProducts(productsCopy)
-            dbHelper.replaceTransactions(salesCopy, expensesCopy)
+            persistHelper.replaceProducts(productsCopy)
+            persistHelper.replaceTransactions(salesCopy, expensesCopy)
             android.util.Log.d("PerfTimer", "sqlite persist (background) ${System.currentTimeMillis() - persistStart}ms")
         } catch (e: Exception) {
             android.util.Log.e("InventoryManager", "local persist failed: ${e.message}")

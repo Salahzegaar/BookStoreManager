@@ -133,14 +133,16 @@ fun InventoryManager.clearSession() {
 
 internal fun InventoryManager.stopRealtimeSync() {
         unregisterNetworkSync()
-        val storeId = activeStoreId
-        if (storeId.isNotBlank()) {
-            val ref = FirebaseDatabase.getInstance().getReference("Kasebo_Stores").child(storeId)
-            storeListener?.let { ref.removeEventListener(it) }
-            scopedStoreListeners.forEach { (childRef, listener) -> childRef.removeEventListener(listener) }
-        }
+        // Invalidate every in-flight start callback, then remove every
+        // stored listener unconditionally: gating removal on a non-blank
+        // activeStoreId left live listeners behind after logout/switch
+        // with no reference left to remove them by.
+        realtimeSyncGeneration++
+        storeListener?.let { listener -> storeListenerRef?.removeEventListener(listener) }
+        scopedStoreListeners.forEach { (childRef, listener) -> childRef.removeEventListener(listener) }
         scopedStoreListeners.clear()
         storeListener = null
+        storeListenerRef = null
         realtimeSyncStarting = false
     }
 

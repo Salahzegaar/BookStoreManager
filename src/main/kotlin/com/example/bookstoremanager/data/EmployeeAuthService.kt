@@ -296,37 +296,85 @@ class EmployeeAuthService(private val context: Context) {
                         return@addOnSuccessListener
                     }
 
-                    val userData = hashMapOf<String, Any>(
-                        "email" to cleanEmail, "storeCode" to storeCode, "uid" to newUid,
-                        "role" to inviteRole, "createdTimestamp" to System.currentTimeMillis()
-                    )
-                    val memberData = hashMapOf<String, Any>(
-                        "uid" to newUid, "email" to cleanEmail, "role" to inviteRole,
-                        "displayName" to invite.child("displayName").getValue(String::class.java).orEmpty(),
-                        "inviteToken" to token, "joinedAt" to System.currentTimeMillis(), "active" to true
-                    )
-                    val updates = hashMapOf<String, Any>(
-                        "Kasebo_Users/$newUid" to userData,
-                        "Kasebo_Stores/$storeCode/members/$newUid" to memberData,
-                        "Kasebo_Stores/$storeCode/employeeInvites/$token/status" to "claimed",
-                        "Kasebo_Stores/$storeCode/employeeInvites/$token/claimedUid" to newUid,
-                        "Kasebo_Stores/$storeCode/employeeInvites/$token/claimedAt" to System.currentTimeMillis(),
-                        "Kasebo_Stores/$storeCode/employeeInviteIndex/${emailIndexKey(cleanEmail)}/status" to "claimed",
-                        "Kasebo_Stores/$storeCode/employeeInviteIndex/${emailIndexKey(cleanEmail)}/claimedUid" to newUid,
-                        "Kasebo_Stores/$storeCode/employeeInviteIndex/${emailIndexKey(cleanEmail)}/claimedAt" to System.currentTimeMillis(),
-                        "Kasebo_InviteIndex/$token/status" to "claimed",
-                        "Kasebo_InviteIndex/$token/claimedUid" to newUid,
-                        "Kasebo_InviteIndex/$token/claimedAt" to System.currentTimeMillis()
-                    )
-                    dbRef.updateChildren(updates).addOnSuccessListener {
-                        val sessionRole = if (inviteRole == "admin") "Admin" else "Cashier"
-                        SessionStore.save(context, storeCode, newUid, sessionRole)
-                        onSuccess(storeCode)
-                    }.addOnFailureListener {
-                        if (createdNewAccount) auth.currentUser?.delete()
-                        auth.signOut()
-                        onFailure("تعذر إكمال ربط الموظف بالمتجر: ${it.message ?: "خطأ"}")
+                    // Never overwrite an existing account's store pointer:
+                    // claiming an invite with an account that already owns
+                    // or belongs to a store would orphan that store. Check
+                    // Kasebo_Users/$uid first; only a confirmed absent
+                    // record may be created here.
+                    fun performClaim(writeUserRecord: Boolean, writeMemberRecord: Boolean) {
+                        val updates = hashMapOf<String, Any>()
+                        if (writeUserRecord) {
+                            updates["Kasebo_Users/$newUid"] = hashMapOf<String, Any>(
+                                "email" to cleanEmail, "storeCode" to storeCode, "uid" to newUid,
+                                "role" to inviteRole, "createdTimestamp" to System.currentTimeMillis()
+                            )
+                        }
+                        if (writeMemberRecord) {
+                            updates["Kasebo_Stores/$storeCode/members/$newUid"] = hashMapOf<String, Any>(
+                                "uid" to newUid, "email" to cleanEmail, "role" to inviteRole,
+                                "displayName" to invite.child("displayName").getValue(String::class.java).orEmpty(),
+                                "inviteToken" to token, "joinedAt" to System.currentTimeMillis(), "active" to true
+                            )
+                        }
+                        updates["Kasebo_Stores/$storeCode/employeeInvites/$token/status"] = "claimed"
+                        updates["Kasebo_Stores/$storeCode/employeeInvites/$token/claimedUid"] = newUid
+                        updates["Kasebo_Stores/$storeCode/employeeInvites/$token/claimedAt"] = System.currentTimeMillis()
+                        updates["Kasebo_Stores/$storeCode/employeeInviteIndex/${emailIndexKey(cleanEmail)}/status"] = "claimed"
+                        updates["Kasebo_Stores/$storeCode/employeeInviteIndex/${emailIndexKey(cleanEmail)}/claimedUid"] = newUid
+                        updates["Kasebo_Stores/$storeCode/employeeInviteIndex/${emailIndexKey(cleanEmail)}/claimedAt"] = System.currentTimeMillis()
+                        updates["Kasebo_InviteIndex/$token/status"] = "claimed"
+                        updates["Kasebo_InviteIndex/$token/claimedUid"] = newUid
+                        updates["Kasebo_InviteIndex/$token/claimedAt"] = System.currentTimeMillis()
+                        dbRef.updateChildren(updates).addOnSuccessListener {
+                            val sessionRole = if (inviteRole == "admin") "Admin" else "Cashier"
+                            SessionStore.save(context, storeCode, newUid, sessionRole)
+                            onSuccess(storeCode)
+                        }.addOnFailureListener {
+                            if (createdNewAccount && writeUserRecord) auth.currentUser?.delete()
+                            auth.signOut()
+                            onFailure("تعذر إكمال ربط الموظف بالمتجر: ${it.message ?: "خطأ"}")
+                        }
                     }
+
+                    dbRef.child("Kasebo_Users").child(newUid).get()
+                        .addOnSuccessListener { existing ->
+                            if (!existing.exists()) {
+                                performClaim(writeUserRecord = true, writeMemberRecord = true)
+                                return@addOnSuccessListener
+                            }
+                            val existingStore = existing.child("storeCode").getValue(String::class.java).orEmpty()
+                            if (existingStore != storeCode) {
+                                auth.signOut()
+                                onFailure("هذا الحساب مرتبط بمتجر آخر بالفعل، فلا يمكنه قبول دعوة لمتجر مختلف. سجّل الدخول بحسابك الحالي أو استعمل بريدًا آخر للدعوة.")
+                                return@addOnSuccessListener
+                            }
+                            // Same store: complete idempotently only if this
+                            // account is already an active member with the
+                            // invited role (e.g. a previous claim partially
+                            // completed). Never rewrite its store pointer.
+                            dbRef.child("Kasebo_Stores").child(storeCode).child("members").child(newUid).get()
+                                .addOnSuccessListener { member ->
+                                    val memberActive = member.child("active").getValue(Boolean::class.java) ?: false
+                                    val memberRole = member.child("role").getValue(String::class.java).orEmpty().lowercase()
+                                    if (member.exists() && memberActive && memberRole == inviteRole) {
+                                        performClaim(writeUserRecord = false, writeMemberRecord = false)
+                                    } else {
+                                        auth.signOut()
+                                        onFailure("حسابك مرتبط بهذا المتجر بالفعل بدور أو حالة مختلفة، فلم تُستبدل بياناته. سجّل الدخول بحسابك الحالي أو اطلب من صاحب المتجر مراجعة عضويتك.")
+                                    }
+                                }
+                                .addOnFailureListener {
+                                    auth.signOut()
+                                    onFailure("تعذر التحقق من عضويتك الحالية، فلم تُغيَّر أي بيانات. تحقق من الاتصال وحاول مجددًا.")
+                                }
+                        }
+                        .addOnFailureListener {
+                            // A transient read failure is not proof that no
+                            // record exists; abort without writing or
+                            // deleting the account so the claim can resume.
+                            auth.signOut()
+                            onFailure("تعذر التحقق من حسابك الحالي، فلم تُقبل الدعوة ولم تُغيَّر أي بيانات. تحقق من الاتصال وحاول مجددًا بنفس البريد وكلمة السر ورمز الدعوة.")
+                        }
                 }.addOnFailureListener {
                     if (createdNewAccount) auth.currentUser?.delete()
                     auth.signOut()
