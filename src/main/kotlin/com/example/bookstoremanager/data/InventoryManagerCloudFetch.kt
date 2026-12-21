@@ -40,6 +40,12 @@ private val fetchStartedAt = HashMap<String, Long>()
 private fun drainFetchWaiters(key: String): List<Pair<() -> Unit, (String) -> Unit>> =
     synchronized(fetchWaiters) { fetchWaiters.remove(key)?.toList() ?: emptyList() }
 
+// A fetch result may only be applied while the same store/user session is
+// still active; after a store switch or logout the result is dropped so
+// old-store data can never land in the new store's cache.
+internal fun InventoryManager.isFetchSessionCurrent(storeId: String, uid: String): Boolean =
+    activeStoreId == storeId && FirebaseAuth.getInstance().currentUser?.uid == uid
+
 // Serialised background writer for the local SQLite cache (keeps heavy writes off the UI thread).
 private val localPersistExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
 
@@ -119,31 +125,55 @@ private fun InventoryManager.fetchDataFromFirebaseNow(storeId: String, onSuccess
     val startedAt = System.currentTimeMillis()
 
     store.child("ownerUid").get().addOnSuccessListener { ownerSnapshot ->
+        if (!isFetchSessionCurrent(cleanStoreId, uid)) {
+            onFailure("تم تبديل المتجر أثناء التحديث، فلم تُطبَّق نتيجة المتجر السابق.")
+            return@addOnSuccessListener
+        }
         if (!ownerSnapshot.exists()) { onFailure("لم يتم العثور على متجر بهذا الكود."); return@addOnSuccessListener }
         if (ownerSnapshot.getValue(String::class.java) == uid) {
+            syncSessionRole(cleanStoreId, uid, "Admin")
             store.get().addOnSuccessListener { snapshot ->
                 android.util.Log.d("PerfTimer", "fetchDataFromFirebase(owner/full) network ${System.currentTimeMillis() - startedAt}ms; parsing async")
                 applyFullStoreSnapshot(snapshot, {
                     android.util.Log.d("PerfTimer", "fetchDataFromFirebase(owner/full) total ${System.currentTimeMillis() - startedAt}ms")
                     onSuccess()
-                }, onFailure)
+                }, onFailure, cleanStoreId, uid)
             }
                 .addOnFailureListener { onFailure("تعذر تحديث بيانات المتجر الآن: ${it.message ?: "لا يوجد اتصال"}. تم الاحتفاظ بالبيانات المحلية.") }
             return@addOnSuccessListener
         }
         store.child("members").child(uid).get().addOnSuccessListener { member ->
+            if (!isFetchSessionCurrent(cleanStoreId, uid)) {
+                onFailure("تم تبديل المتجر أثناء التحديث، فلم تُطبَّق نتيجة المتجر السابق.")
+                return@addOnSuccessListener
+            }
             val active = member.child("active").getValue(Boolean::class.java) ?: false
             val role = member.child("role").getValue(String::class.java).orEmpty().lowercase()
             if (!member.exists() || !active || role !in listOf("admin", "cashier")) {
                 clearSession(); onFailure("لا تملك صلاحية الوصول إلى هذا المتجر."); return@addOnSuccessListener
             }
-            loadMemberScopedStore(store, onSuccess, onFailure, startedAt)
+            // Sync the local session role with the server role so a
+            // demotion/promotion mid-session updates dashboard financial
+            // visibility and listener scope without re-login.
+            val sessionRole = if (role == "admin") "Admin" else "Cashier"
+            val roleChanged = SessionStore.storeId(context) == cleanStoreId &&
+                SessionStore.uid(context) == uid &&
+                SessionStore.role(context) != sessionRole
+            syncSessionRole(cleanStoreId, uid, sessionRole)
+            if (roleChanged && (storeListener != null || scopedStoreListeners.isNotEmpty())) {
+                stopRealtimeSync()
+                startRealtimeSync()
+            }
+            loadMemberScopedStore(store, cleanStoreId, uid, role, onSuccess, onFailure, startedAt)
         }.addOnFailureListener { onFailure("تعذر التحقق من عضوية المتجر.") }
     }.addOnFailureListener { onFailure("تعذر التحقق من المتجر: ${it.message ?: "خطأ اتصال"}") }
 }
 
 private fun InventoryManager.loadMemberScopedStore(
     store: com.google.firebase.database.DatabaseReference,
+    storeId: String,
+    uid: String,
+    role: String,
     onSuccess: () -> Unit,
     onFailure: (String) -> Unit,
     startedAt: Long = System.currentTimeMillis()
@@ -152,14 +182,20 @@ private fun InventoryManager.loadMemberScopedStore(
     Thread {
         try {
             val t0 = System.currentTimeMillis()
+            // Phase 0: financial nodes are owner/active-admin only in the
+            // rules. Cashiers must not even attempt to read them, and a
+            // denied/skipped financial read must never fail the whole load.
+            val canReadFinancials = role == "admin"
             val productsTask = store.child("products").get()
             val salesTask = store.child("sales").get()
-            val expensesTask = store.child("expenses").get()
             val customersTask = store.child("customers").get()
-            val cashTask = store.child("totalCash").get()
-            val profitTask = store.child("totalProfit").get()
+            val expensesTask = if (canReadFinancials) store.child("expenses").get() else null
+            val cashTask = if (canReadFinancials) store.child("totalCash").get() else null
+            val profitTask = if (canReadFinancials) store.child("totalProfit").get() else null
             Tasks.await(
-                Tasks.whenAllComplete(productsTask, salesTask, expensesTask, customersTask, cashTask, profitTask),
+                Tasks.whenAllComplete(
+                    listOfNotNull(productsTask, salesTask, customersTask, expensesTask, cashTask, profitTask)
+                ),
                 FIREBASE_TIMEOUT_MS,
                 TimeUnit.MILLISECONDS
             )
@@ -167,15 +203,18 @@ private fun InventoryManager.loadMemberScopedStore(
 
             val productsSnap = if (productsTask.isSuccessful) productsTask.result else throw (productsTask.exception ?: RuntimeException("تعذر قراءة المنتجات."))
             val salesSnap = if (salesTask.isSuccessful) salesTask.result else throw (salesTask.exception ?: RuntimeException("تعذر قراءة المبيعات."))
-            val expensesSnap = if (expensesTask.isSuccessful) expensesTask.result else throw (expensesTask.exception ?: RuntimeException("تعذر قراءة المصروفات."))
             val customersSnap = if (customersTask.isSuccessful) customersTask.result else throw (customersTask.exception ?: RuntimeException("تعذر قراءة العملاء."))
-            val cashSnap = if (cashTask.isSuccessful) cashTask.result else null
-            val profitSnap = if (profitTask.isSuccessful) profitTask.result else null
+            // Financial snapshots are optional: skipped for cashiers, and a
+            // denied read for an admin degrades to empty/zero instead of
+            // failing products/sales/customers loading.
+            val expensesSnap = expensesTask?.takeIf { it.isSuccessful }?.result
+            val cashSnap = cashTask?.takeIf { it.isSuccessful }?.result
+            val profitSnap = profitTask?.takeIf { it.isSuccessful }?.result
 
             val parseStart = System.currentTimeMillis()
             val products = productsSnap.children.mapNotNull { parseProductSnapshot(it) }
             val sales = salesSnap.children.mapNotNull { parseSaleSnapshot(it) }
-            val expenses = expensesSnap.children.mapNotNull { parseExpenseSnapshot(it) }
+            val expenses = expensesSnap?.children?.mapNotNull { parseExpenseSnapshot(it) } ?: emptyList()
             val customers = customersSnap.children.map { cSnap ->
                 val cust = CustomerAccount(
                     id = cSnap.child("id").value?.toString() ?: cSnap.key.orEmpty(),
@@ -195,11 +234,19 @@ private fun InventoryManager.loadMemberScopedStore(
                 ))
                 cust
             }
-            val totalCash = cashSnap?.value?.toString()?.toDoubleOrNull() ?: sales.sumOf { it.revenue }
-            val totalProfit = profitSnap?.value?.toString()?.toDoubleOrNull() ?: sales.sumOf { it.profit }
+            // Never synthesize financial totals from sales for a cashier:
+            // 0 here means "not available to this role", and the dashboard
+            // hides the financial card for cashiers instead of showing a
+            // fabricated total as real.
+            val totalCash = cashSnap?.value?.toString()?.toDoubleOrNull() ?: 0.0
+            val totalProfit = profitSnap?.value?.toString()?.toDoubleOrNull() ?: 0.0
             android.util.Log.d("PerfTimer", "loadMemberScopedStore parse ${System.currentTimeMillis() - parseStart}ms (p=${products.size} s=${sales.size} e=${expenses.size} c=${customers.size})")
 
             Handler(Looper.getMainLooper()).post {
+                if (!isFetchSessionCurrent(storeId, uid)) {
+                    onFailure("تم تبديل المتجر أثناء التحديث، فلم تُطبَّق نتيجة المتجر السابق.")
+                    return@post
+                }
                 totalCashCollected = totalCash
                 totalRealProfit = totalProfit
                 replaceLocalData(products, sales, expenses, customers)
@@ -217,9 +264,15 @@ private fun InventoryManager.loadMemberScopedStore(
 internal fun InventoryManager.applyFullStoreSnapshot(
     snapshot: DataSnapshot,
     onSuccess: () -> Unit,
-    onFailure: (String) -> Unit
+    onFailure: (String) -> Unit,
+    expectedStoreId: String? = null,
+    expectedUid: String? = null
 ) {
     if (!snapshot.exists()) { onFailure("لم يتم العثور على متجر بهذا الكود."); return }
+    if (expectedStoreId != null && expectedUid != null && !isFetchSessionCurrent(expectedStoreId, expectedUid)) {
+        onFailure("تم تبديل المتجر أثناء التحديث، فلم تُطبَّق نتيجة المتجر السابق.")
+        return
+    }
     // Parse/persist off the Firebase callback thread to avoid blocking UI on large stores.
     Thread {
         try {
@@ -250,6 +303,10 @@ internal fun InventoryManager.applyFullStoreSnapshot(
             }
             android.util.Log.d("PerfTimer", "applyFullStoreSnapshot parse ${System.currentTimeMillis()-t0}ms (p=${products.size} s=${sales.size} e=${expenses.size} c=${customers.size})")
             Handler(Looper.getMainLooper()).post {
+                if (expectedStoreId != null && expectedUid != null && !isFetchSessionCurrent(expectedStoreId, expectedUid)) {
+                    onFailure("تم تبديل المتجر أثناء التحديث، فلم تُطبَّق نتيجة المتجر السابق.")
+                    return@post
+                }
                 totalCashCollected = totalCash
                 totalRealProfit = totalProfit
                 replaceLocalData(products, sales, expenses, customers)
@@ -273,11 +330,15 @@ private fun InventoryManager.replaceLocalData(
     val productsCopy = products.toList()
     val salesCopy = sales.toList()
     val expensesCopy = expenses.toList()
+    // Capture this store's helper now: reading dbHelper inside the
+    // background task could write this store's data into a newly bound
+    // store's database after a switch.
+    val persistHelper = dbHelper
     localPersistExecutor.execute {
         try {
             val persistStart = System.currentTimeMillis()
-            dbHelper.replaceProducts(productsCopy)
-            dbHelper.replaceTransactions(salesCopy, expensesCopy)
+            persistHelper.replaceProducts(productsCopy)
+            persistHelper.replaceTransactions(salesCopy, expensesCopy)
             android.util.Log.d("PerfTimer", "sqlite persist (background) ${System.currentTimeMillis() - persistStart}ms")
         } catch (e: Exception) {
             android.util.Log.e("InventoryManager", "local persist failed: ${e.message}")

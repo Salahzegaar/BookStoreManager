@@ -94,7 +94,7 @@ fun LoginAuthScreen(
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            text = when { isEmployeeJoinMode -> "أدخل بيانات حسابك ورمز الدعوة الذي أعطاك إياه صاحب المتجر:"; isSignUpMode -> "أدخل بريدك وكلمة السر لتسجيل حسابك وتوليد كود المتجر تلقائياً:"; else -> "أدخل بريدك الإلكتروني وكلمة السر للدخول إلى متجرك:" },
+            text = when { isEmployeeJoinMode -> "أدخل بيانات حسابك ورمز الدعوة الذي أعطاك إياه صاحب المتجر. سنرسل رابط تحقق إلى بريدك؛ افتحه ثم اضغط زر الانضمام مجددًا بنفس البيانات لإكمال الربط. الدعوة صالحة 48 ساعة:"; isSignUpMode -> "أدخل بريدك وكلمة السر لتسجيل حسابك. سنرسل رابط تحقق إلى بريدك؛ افتحه ثم اضغط زر الإنشاء مجددًا بنفس البيانات لتوليد كود المتجر:"; else -> "أدخل بريدك الإلكتروني وكلمة السر للدخول إلى متجرك:" },
             color = AppTheme.subText(isDark),
             fontSize = 13.sp
         )
@@ -131,7 +131,7 @@ fun LoginAuthScreen(
             }
         } else {
             PrimaryAppButton(
-                text = if (isSignUpMode) "إنشاء الحساب وتوليد الكود ✨" else "تسجيل الدخول والمزامنة ☁️",
+                text = when { isEmployeeJoinMode -> "الانضمام إلى المتجر 👤"; isSignUpMode -> "إنشاء الحساب وتوليد الكود ✨"; else -> "تسجيل الدخول والمزامنة ☁️" },
                 modifier = Modifier.fillMaxWidth()
             ) {
                 val cleanEmail = emailInput.trim()
@@ -156,7 +156,7 @@ fun LoginAuthScreen(
                         },
                         onFailure = { errMsg ->
                             isLoading = false
-                            Toast.makeText(context, "فشل الانضمام: $errMsg", Toast.LENGTH_LONG).show()
+                            Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
                         }
                     )
                 } else if (isSignUpMode) {
@@ -169,7 +169,7 @@ fun LoginAuthScreen(
                         },
                         onFailure = { errMsg ->
                             isLoading = false
-                            Toast.makeText(context, "فشل إنشاء الحساب: $errMsg", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
                         }
                     )
                 } else {
@@ -183,7 +183,7 @@ fun LoginAuthScreen(
                         },
                         onFailure = { err ->
                             isLoading = false
-                            Toast.makeText(context, "فشل تسجيل الدخول: تأكد من الإيميل وكلمة السر", Toast.LENGTH_LONG).show()
+                            Toast.makeText(context, err, Toast.LENGTH_LONG).show()
                         }
                     )
                 }

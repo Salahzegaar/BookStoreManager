@@ -140,17 +140,27 @@ fun InventoryManager.startRealtimeSync(onUpdate: () -> Unit = {}) {
     val storeId = activeStoreId.ifBlank { getCurrentStoreId() }
     val uid = FirebaseAuth.getInstance().currentUser?.uid
     if (storeId.isBlank() || uid.isNullOrBlank()) return
-    if (storeListener != null || scopedStoreListeners.isNotEmpty()) return
+    if (storeListener != null || scopedStoreListeners.isNotEmpty() || realtimeSyncStarting) return
+    realtimeSyncStarting = true
+    // Every async callback below re-checks this generation plus store/user
+    // identity, so a callback from a previous store/user session can never
+    // attach listeners, reset the starting flag, or clear a newer session.
+    val generation = ++realtimeSyncGeneration
+    fun isCurrentSession(): Boolean =
+        generation == realtimeSyncGeneration &&
+            activeStoreId == storeId &&
+            FirebaseAuth.getInstance().currentUser?.uid == uid
     val storeRef = FirebaseDatabase.getInstance().getReference("Kasebo_Stores").child(storeId)
     storeRef.child("ownerUid").get().addOnSuccessListener { ownerSnapshot ->
-        if (activeStoreId != storeId || FirebaseAuth.getInstance().currentUser?.uid != uid) return@addOnSuccessListener
+        if (!isCurrentSession()) return@addOnSuccessListener
         if (ownerSnapshot.getValue(String::class.java) == uid) {
+            syncSessionRole(storeId, uid, "Admin")
             var latestSnapshot: DataSnapshot? = null
             var applyScheduled = false
             val ownerHandler = android.os.Handler(android.os.Looper.getMainLooper())
             val listener = object : ValueEventListener {
                 override fun onDataChange(snapshot: DataSnapshot) {
-                    if (activeStoreId != storeId || FirebaseAuth.getInstance().currentUser?.uid != uid) return
+                    if (!isCurrentSession()) return
                     if (isOfflineDirty()) { if (hasNetwork()) autoSyncToCloud(); return }
                     // Coalesce bursts: parse/persist only the newest snapshot once per 250ms window.
                     latestSnapshot = snapshot
@@ -160,42 +170,125 @@ fun InventoryManager.startRealtimeSync(onUpdate: () -> Unit = {}) {
                         applyScheduled = false
                         val snap = latestSnapshot ?: return@postDelayed
                         latestSnapshot = null
-                        if (activeStoreId != storeId || FirebaseAuth.getInstance().currentUser?.uid != uid || isOfflineDirty()) return@postDelayed
-                        applyFullStoreSnapshot(snap, onUpdate, { android.util.Log.e("InventoryManager", it) })
+                        if (!isCurrentSession() || isOfflineDirty()) return@postDelayed
+                        applyFullStoreSnapshot(snap, onUpdate, { android.util.Log.e("InventoryManager", it) }, storeId, uid)
                     }, 250L)
                 }
-                override fun onCancelled(error: DatabaseError) { if (error.code == DatabaseError.PERMISSION_DENIED) clearSession() }
+                override fun onCancelled(error: DatabaseError) {
+                    if (error.code == DatabaseError.PERMISSION_DENIED && isCurrentSession()) clearSession()
+                }
             }
             storeListener = listener
+            storeListenerRef = storeRef
+            realtimeSyncStarting = false
             storeRef.addValueEventListener(listener)
         } else {
             storeRef.child("members").child(uid).get().addOnSuccessListener { member ->
+                if (!isCurrentSession()) return@addOnSuccessListener
                 val active = member.child("active").getValue(Boolean::class.java) ?: false
                 val role = member.child("role").getValue(String::class.java).orEmpty().lowercase()
-                if (!member.exists() || !active || role !in listOf("admin", "cashier")) { clearSession(); return@addOnSuccessListener }
-                // IMPORTANT (perf): do NOT attach one listener per node that re-fetches the whole store.
-                // That caused an N+1-style fan-out (6 listeners -> 6 full multi-node reads per change).
-                // A single root listener gives one snapshot per change; we debounce locally.
+                if (!member.exists() || !active || role !in listOf("admin", "cashier")) { realtimeSyncStarting = false; clearSession(); return@addOnSuccessListener }
+                syncSessionRole(storeId, uid, if (role == "admin") "Admin" else "Cashier")
+                // Phase 0: members may not read the store root (owner-only),
+                // so attach listeners only to child nodes this role may
+                // read. Each listener is cheap: it only schedules the same
+                // debounced, request-coalesced, role-scoped refetch below,
+                // so several listeners still cause one fetch per change
+                // burst instead of an N+1 fan-out.
+                val memberNodes = mutableListOf("products", "sales", "customers", "members/$uid")
+                if (role == "admin") {
+                    // Financial nodes are owner/active-admin only; a cashier
+                    // must never attach a listener to them.
+                    memberNodes.addAll(listOf("expenses", "totalCash", "totalProfit"))
+                }
                 var pending = false
                 val debounceMs = 400L
                 val handler = android.os.Handler(android.os.Looper.getMainLooper())
-                val listener = object : ValueEventListener {
-                    override fun onDataChange(snapshot: DataSnapshot) {
-                        if (activeStoreId != storeId || FirebaseAuth.getInstance().currentUser?.uid != uid || isOfflineDirty()) return
-                        if (pending) return
-                        pending = true
-                        handler.postDelayed({
-                            pending = false
-                            if (activeStoreId != storeId || FirebaseAuth.getInstance().currentUser?.uid != uid || isOfflineDirty()) return@postDelayed
-                            fetchDataFromFirebase(storeId, onUpdate) { android.util.Log.e("InventoryManager", it) }
-                        }, debounceMs)
-                    }
-                    override fun onCancelled(error: DatabaseError) { if (error.code == DatabaseError.PERMISSION_DENIED) clearSession() }
+                fun scheduleRefetch() {
+                    if (!isCurrentSession() || isOfflineDirty()) return
+                    if (pending) return
+                    pending = true
+                    handler.postDelayed({
+                        pending = false
+                        if (!isCurrentSession() || isOfflineDirty()) return@postDelayed
+                        fetchDataFromFirebase(storeId, onUpdate) { android.util.Log.e("InventoryManager", it) }
+                    }, debounceMs)
                 }
-                scopedStoreListeners.add(storeRef to listener)
-                storeRef.addValueEventListener(listener)
-                fetchDataFromFirebase(storeId, onUpdate) { android.util.Log.e("InventoryManager", it) }
-            }.addOnFailureListener { clearSession() }
+                for (node in memberNodes) {
+                    val childRef = storeRef.child(node)
+                    val listener = object : ValueEventListener {
+                        override fun onDataChange(snapshot: DataSnapshot) {
+                            if (!isCurrentSession()) return
+                            if (node == "members/$uid") {
+                                val nowActive = snapshot.child("active").getValue(Boolean::class.java) ?: false
+                                val nowRole = snapshot.child("role").getValue(String::class.java).orEmpty().lowercase()
+                                if (!snapshot.exists() || !nowActive || nowRole !in listOf("admin", "cashier")) {
+                                    clearSession()
+                                    return
+                                }
+                                val nowSessionRole = if (nowRole == "admin") "Admin" else "Cashier"
+                                if (SessionStore.role(context) != nowSessionRole) {
+                                    // Demotion/promotion mid-session: sync
+                                    // the local role (dashboard financial
+                                    // visibility) and rebuild listener
+                                    // scope for the new role immediately,
+                                    // without waiting for re-login.
+                                    syncSessionRole(storeId, uid, nowSessionRole)
+                                    stopRealtimeSync()
+                                    startRealtimeSync(onUpdate)
+                                    scheduleRefetchAfterRestart(storeId, onUpdate)
+                                    return
+                                }
+                            }
+                            scheduleRefetch()
+                        }
+                        override fun onCancelled(error: DatabaseError) {
+                            if (error.code != DatabaseError.PERMISSION_DENIED || !isCurrentSession()) return
+                            // Loss of the membership record or any core node
+                            // (products/sales/customers) ends the session:
+                            // silently keeping stale sales/customers data
+                            // is worse than a clean re-login. A denied
+                            // financial node (e.g. admin demoted to
+                            // cashier) just triggers a refetch under the
+                            // current role, which also resyncs the role
+                            // and listener scope.
+                            if (node in listOf("members/$uid", "products", "sales", "customers")) {
+                                clearSession()
+                            } else {
+                                android.util.Log.e("InventoryManager", "member listener denied on $node; refetching with current role")
+                                scheduleRefetch()
+                            }
+                        }
+                    }
+                    scopedStoreListeners.add(childRef to listener)
+                    childRef.addValueEventListener(listener)
+                }
+                realtimeSyncStarting = false
+            }.addOnFailureListener {
+                if (isCurrentSession()) { realtimeSyncStarting = false; clearSession() }
+            }
         }
-    }.addOnFailureListener { android.util.Log.e("InventoryManager", "تعذر التحقق من ملكية المتجر") }
+    }.addOnFailureListener {
+        if (isCurrentSession()) realtimeSyncStarting = false
+        android.util.Log.e("InventoryManager", "تعذر التحقق من ملكية المتجر")
+    }
+}
+
+/**
+ * Keep the local session role in step with the server role so dashboard
+ * financial visibility and listener scope follow demotion/promotion during
+ * a session. Only touches the session when it still belongs to this
+ * store/user; unknown roles are stored blank (least privilege).
+ */
+internal fun InventoryManager.syncSessionRole(storeId: String, uid: String, sessionRole: String) {
+    if (SessionStore.storeId(context) != storeId || SessionStore.uid(context) != uid) return
+    if (SessionStore.role(context) == sessionRole) return
+    SessionStore.save(context, storeId, uid, sessionRole)
+    notifyDataChanged()
+}
+
+private fun InventoryManager.scheduleRefetchAfterRestart(storeId: String, onUpdate: () -> Unit) {
+    // The listeners that would have scheduled this refetch were just
+    // replaced for the new role; fetch once so data and totals match it.
+    fetchDataFromFirebase(storeId, onUpdate) { android.util.Log.e("InventoryManager", it) }
 }

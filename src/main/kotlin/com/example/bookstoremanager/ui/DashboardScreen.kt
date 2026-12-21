@@ -57,7 +57,7 @@ fun ERPDashboardTab(
 ) {
     val context = LocalContext.current
     val prefs = SessionStore.currentStorePrefs(context)
-    val isAdmin = SessionStore.role(context).ifBlank { "Admin" } == "Admin"
+    val isAdmin = SessionStore.role(context) == "Admin"
     val storeName = prefs.getString("store_name", "كاسبو - Kasebo POS") ?: "كاسبو - Kasebo POS"
 
     val lowStockCount = inventoryManager.getLowStockCount()
@@ -103,13 +103,14 @@ fun ERPDashboardTab(
             ) { Icon(Icons.Default.Lightbulb, contentDescription = "الملخص", tint = AppTheme.PremiumGold, modifier = Modifier.size(24.dp)) }
         }
 
-        // البطاقة المالية
-        PremiumCard(isDark = isDark) {
+        // البطاقة المالية — للمالك/المدير فقط؛ الكاشير لا يقرأ الإجماليات
+        // المالية في قواعد المرحلة 0، فلا نعرض له رقمًا مصنّعًا كأنه حقيقي.
+        if (isAdmin) PremiumCard(isDark = isDark) {
             Text("إجمالي المبيعات المحصلة", color = AppTheme.subText(isDark), fontSize = 13.sp, fontWeight = FontWeight.Medium)
             Spacer(Modifier.height(8.dp))
             Text(totalCash.toDzd(), color = AppTheme.PremiumGold, fontSize = 34.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
 
-            if (isAdmin) {
+            run {
                 Spacer(Modifier.height(20.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Column {
@@ -213,7 +214,7 @@ fun ERPDashboardTab(
     if (showExpenseDialog) ExpenseDialog(inventoryManager, isDark, { showExpenseDialog = false }, onDataChanged)
     if (showSalesHistoryDialog) StoreSalesHistoryDialog(inventoryManager, refreshTrigger, isDark) { showSalesHistoryDialog = false }
     if (showFinancialReportDialog) FinancialReportDialog(inventoryManager, refreshTrigger, isDark) { showFinancialReportDialog = false }
-    if (showDailyInsightsDialog) DailySmartInsightsDialog(inventoryManager, isDark) { showDailyInsightsDialog = false }
+    if (showDailyInsightsDialog) DailySmartInsightsDialog(inventoryManager, isDark, isAdmin) { showDailyInsightsDialog = false }
 }
 
 data class MenuGridItem(val title: String, val icon: ImageVector, val dest: String, val isSubScreen: Boolean)
@@ -310,7 +311,7 @@ fun StoreSalesHistoryDialog(inventoryManager: InventoryManager, refreshTrigger: 
 }
 
 @Composable
-fun DailySmartInsightsDialog(inventoryManager: InventoryManager, isDark: Boolean, onDismiss: () -> Unit) {
+fun DailySmartInsightsDialog(inventoryManager: InventoryManager, isDark: Boolean, isAdmin: Boolean, onDismiss: () -> Unit) {
     val sales = inventoryManager.getSalesHistory()
     val todaySales = sales.filter { (System.currentTimeMillis() - it.timestamp) <= 24 * 60 * 60 * 1000L }
     val todayRevenue = todaySales.sumOf { it.revenue }
@@ -324,7 +325,7 @@ fun DailySmartInsightsDialog(inventoryManager: InventoryManager, isDark: Boolean
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 ReportItemCard("مبيعات اليوم", todayRevenue.toDzd(), AppTheme.text(isDark), isDark)
-                ReportItemCard("أرباح اليوم التقديرية", todayProfit.toDzd(), AppTheme.ColorSuccess, isDark)
+                if (isAdmin) ReportItemCard("أرباح اليوم التقديرية", todayProfit.toDzd(), AppTheme.ColorSuccess, isDark)
                 ReportItemCard("نواقص المخزون", "$lowStockCount منتجات", if(lowStockCount > 0) AppTheme.ColorDanger else AppTheme.ColorSuccess, isDark)
                 ReportItemCard("منتجات قريبة الانتهاء", "$expiringCount منتجات", if(expiringCount > 0) AppTheme.ColorDanger else AppTheme.ColorSuccess, isDark)
             }

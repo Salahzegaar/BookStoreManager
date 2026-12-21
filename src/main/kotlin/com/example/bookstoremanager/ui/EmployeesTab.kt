@@ -206,7 +206,7 @@ fun EmployeesTab(employeesManager: EmployeesManager, isDark: Boolean, onBack: ()
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Column {
                                 Text("دعوات الموظفين", fontWeight = FontWeight.Bold, color = AppTheme.text(isDark))
-                                Text("الرمز محفوظ هنا ويمكن نسخه في أي وقت قبل انتهاء الدعوة", fontSize = 10.sp, color = AppTheme.subText(isDark))
+                                Text("الدعوات الجديدة صالحة 48 ساعة. الرمز محفوظ هنا ويمكن نسخه في أي وقت قبل انتهاء الدعوة", fontSize = 10.sp, color = AppTheme.subText(isDark))
                             }
                             TextButton(onClick = { loadEmployeeInvites() }) { Text("تحديث", fontSize = 11.sp, color = AppTheme.GoldPrimary) }
                         }
